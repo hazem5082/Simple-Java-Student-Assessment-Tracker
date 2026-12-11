@@ -1,10 +1,9 @@
 import java.io.Console;
 import java.io.IOException;
-import java.io.Reader;
-import java.io.Writer;
-import java.nio.channels.FileChannel;
-import java.nio.channels.FileLock;
-import java.nio.file.*;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.PrintWriter;
 import java.security.*;
 import java.util.*;
 import javax.crypto.SecretKeyFactory;
@@ -12,26 +11,50 @@ import javax.crypto.spec.PBEKeySpec;
 
 public class StudentAssessmentTracker {
     // NOTE: Start of Hazem's work.
-    static final Scanner INPUT = new Scanner(System.in);
-    static final ArrayList<Account> accounts = new ArrayList<>();
-    static final ArrayList<Student> students = new ArrayList<>();
-    static final ArrayList<Assessment> assessments = new ArrayList<>();
-    static final ArrayList<Grade> grades = new ArrayList<>();
-    static final Path DATA = Paths.get("data");
-    static final Path STORE = DATA.resolve("tracker.properties");
-    static final int HASH_ITERATIONS = 210_000;
-    static final SecureRandom RANDOM = new SecureRandom();
-    static Account current;
+    private static final Scanner INPUT = new Scanner(System.in);
+    private static final Account[] accounts = new Account[100];
+    private static final Student[] students = new Student[1000];
+    private static final Assessment[] assessments = new Assessment[500];
+    private static final Grade[] grades = new Grade[100000];
+    private static int accountCount, studentCount, assessmentCount, gradeCount;
+    private static final File DATA = new File("data");
+    private static final File STORE = new File(DATA, "tracker.txt");
+    private static final File BACKUP = new File(DATA, "tracker.txt.bak");
+    private static final int HASH_ITERATIONS = 210_000;
+    private static final SecureRandom RANDOM = new SecureRandom();
+    private static Account current;
 
     static class Account {
-        String username, role, salt, hash;
-        int failures;
-        long lockedUntil;
+        private final String username, role, salt, hash;
+        private int failures;
+        private long lockedUntil;
+
         Account(String username, String role, String salt, String hash) {
             this.username = username;
             this.role = role;
             this.salt = salt;
             this.hash = hash;
+        }
+
+        String getUsername() { return username; }
+        String getRole() { return role; }
+        String getSalt() { return salt; }
+        String getHash() { return hash; }
+        int getFailures() { return failures; }
+        long getLockedUntil() { return lockedUntil; }
+
+        void resetLogin() { failures = 0; lockedUntil = 0; }
+
+        void failedLogin(long now) {
+            failures++;
+            if (failures >= 3) lockedUntil = now + 60000;
+        }
+
+        void restoreLogin(int failures, long lockedUntil) throws IOException {
+            if (failures < 0 || failures > 3 || lockedUntil < 0
+                    || (failures == 3) != (lockedUntil > 0)) throw new IOException();
+            this.failures = failures;
+            this.lockedUntil = lockedUntil;
         }
     }
 
@@ -99,7 +122,7 @@ public class StudentAssessmentTracker {
     static void setup() throws IOException, GeneralSecurityException {
         System.out.println("First run: create the teacher account. There is no default password.");
         String name = username();
-        accounts.add(newAccount(name, "TEACHER"));
+        accounts[accountCount++] = newAccount(name, "TEACHER");
         save();
         System.out.println("Teacher account saved.");
     }
@@ -112,33 +135,30 @@ public class StudentAssessmentTracker {
         Account account = findAccount(name);
         try {
             String salt = "AAAAAAAAAAAAAAAAAAAAAA==";
-            if (account != null) salt = account.salt;
+            if (account != null) salt = account.getSalt();
             String candidate = hashPassword(secret, salt);
             boolean correct = account != null && MessageDigest.isEqual(
-                    Base64.getDecoder().decode(candidate), Base64.getDecoder().decode(account.hash));
+                    Base64.getDecoder().decode(candidate), Base64.getDecoder().decode(account.getHash()));
             long now = System.currentTimeMillis();
-            if (account != null && now < account.lockedUntil) {
+            if (account != null && now < account.getLockedUntil()) {
                 System.out.println("Login unsuccessful.");
                 return true;
             }
-            if (account != null && account.lockedUntil != 0) {
-                account.failures = 0;
-                account.lockedUntil = 0;
+            if (account != null && account.getLockedUntil() != 0) {
+                account.resetLogin();
             }
             if (!correct) {
                 if (account != null) {
-                    account.failures++;
-                    if (account.failures >= 3) account.lockedUntil = now + 60_000;
+                    account.failedLogin(now);
                     save();
                 }
                 System.out.println("Login unsuccessful.");
                 return true;
             }
-            account.failures = 0;
-            account.lockedUntil = 0;
+            account.resetLogin();
             save();
             current = account;
-            System.out.println("Welcome, " + current.username + " (" + current.role + ").");
+            System.out.println("Welcome, " + current.getUsername() + " (" + current.getRole() + ").");
             return true;
         } finally {
             Arrays.fill(secret, '\0');
@@ -146,13 +166,17 @@ public class StudentAssessmentTracker {
     }
 
     static boolean teacher() {
-        if (current != null && current.role.equals("TEACHER")) return true;
+        if (current != null && current.getRole().equals("TEACHER")) return true;
         System.out.println("Permission denied: teacher account required.");
         return false;
     }
 
     static void manageAccounts() throws IOException, GeneralSecurityException {
         if (!teacher()) return;
+        if (accountCount == accounts.length) {
+            System.out.println("Account limit reached.");
+            return;
+        }
         String name = username();
         if (findAccount(name) != null) {
             System.out.println("Username already exists.");
@@ -162,102 +186,116 @@ public class StudentAssessmentTracker {
         String roleName = "ASSISTANT";
         if (role == 1) roleName = "TEACHER";
         Account account = newAccount(name, roleName);
-        accounts.add(account);
+        accounts[accountCount++] = account;
         save();
         System.out.println("Account saved.");
     }
 
+    static void copyFile(File source, File target) throws IOException {
+        try (FileInputStream input = new FileInputStream(source);
+             FileOutputStream output = new FileOutputStream(target)) {
+            byte[] buffer = new byte[4096];
+            int count;
+            while ((count = input.read(buffer)) != -1) output.write(buffer, 0, count);
+        }
+    }
+
     static void save() throws IOException {
-        Properties properties = new Properties();
-        properties.setProperty("version", "1");
-        for (Account account : accounts) {
-            properties.setProperty("user." + account.username, String.join("\t", account.role,
-                    account.salt, account.hash, "" + account.failures, "" + account.lockedUntil));
-        }
-        for (Student student : students) {
-            properties.setProperty("student." + student.id, student.name + "\t" + student.group);
-        }
-        for (Assessment assessment : assessments) {
-            properties.setProperty("assessment." + assessment.id, assessment.title + "\t"
-                    + assessment.group + "\t" + assessment.maximum);
-        }
-        for (Grade grade : grades) {
-            properties.setProperty("grade." + grade.studentId + ":" + grade.assessmentId,
-                    Double.toString(grade.mark));
-        }
-        Path temporary = Files.createTempFile(DATA, "tracker-", ".tmp");
-        try {
-            try (Writer writer = Files.newBufferedWriter(temporary)) {
-                properties.store(writer, "CN4001 local private records - do not upload");
+        File pending = new File(DATA, "tracker.tmp");
+        try (PrintWriter out = new PrintWriter(pending, "UTF-8")) {
+            out.println("CN4001\t1");
+            for (int i = 0; i < accountCount; i++) {
+                Account a = accounts[i];
+                out.println("ACCOUNT\t" + a.getUsername() + "\t" + a.getRole() + "\t"
+                        + a.getSalt() + "\t" + a.getHash() + "\t" + a.getFailures()
+                        + "\t" + a.getLockedUntil());
             }
-            if (Files.exists(STORE)) {
-                Files.copy(STORE, DATA.resolve("tracker.properties.bak"), StandardCopyOption.REPLACE_EXISTING);
+            for (int i = 0; i < studentCount; i++) {
+                Student t = students[i];
+                out.println("STUDENT\t" + t.getId() + "\t" + t.getName() + "\t" + t.getGroup());
             }
-            Files.move(temporary, STORE, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-        } finally {
-            Files.deleteIfExists(temporary);
+            for (int i = 0; i < assessmentCount; i++) {
+                Assessment a = assessments[i];
+                out.println("ASSESSMENT\t" + a.getId() + "\t" + a.getTitle() + "\t"
+                        + a.getGroup() + "\t" + a.getMaximum());
+            }
+            for (int i = 0; i < gradeCount; i++) {
+                Grade g = grades[i];
+                out.println("GRADE\t" + g.getStudentId() + "\t" + g.getAssessmentId() + "\t" + g.getMark());
+            }
+            if (out.checkError()) throw new IOException();
+        }
+        if (STORE.exists()) copyFile(STORE, BACKUP);
+        else copyFile(pending, BACKUP);
+        copyFile(pending, STORE);
+    }
+
+    static void readRecord(String[] f) throws IOException {
+        switch (f[0]) {
+            case "ACCOUNT":
+                if (f.length != 7 || accountCount == accounts.length || !validUsername(f[1])
+                        || findAccount(f[1]) != null || !(f[2].equals("TEACHER") || f[2].equals("ASSISTANT"))
+                        || Base64.getDecoder().decode(f[3]).length != 16
+                        || Base64.getDecoder().decode(f[4]).length != 32) throw new IOException();
+                Account account = new Account(f[1], f[2], f[3], f[4]);
+                account.restoreLogin(Integer.parseInt(f[5]), Long.parseLong(f[6]));
+                accounts[accountCount++] = account;
+                break;
+            case "STUDENT":
+                if (f.length != 4 || studentCount == students.length || !validId(f[1])
+                        || findStudent(f[1]) != null || !validText(f[2], 100)
+                        || !validName(f[2]) || !validText(f[3], 50)) throw new IOException();
+                students[studentCount++] = new Student(f[1], f[2], f[3]);
+                break;
+            case "ASSESSMENT":
+                if (f.length != 5 || assessmentCount == assessments.length || !validId(f[1])
+                        || findAssessment(f[1]) != null || !validText(f[2], 100)
+                        || !validText(f[3], 50)) throw new IOException();
+                double maximum = Double.parseDouble(f[4]);
+                if (!Double.isFinite(maximum) || maximum <= 0 || maximum > 1000000) throw new IOException();
+                assessments[assessmentCount++] = new Assessment(f[1], f[2], f[3], maximum);
+                break;
+            case "GRADE":
+                if (f.length != 4 || gradeCount == grades.length || !validId(f[1]) || !validId(f[2])
+                        || findGrade(f[1], f[2]) != null) throw new IOException();
+                double value = Double.parseDouble(f[3]);
+                if (!Double.isFinite(value) || value < 0) throw new IOException();
+                grades[gradeCount++] = new Grade(f[1], f[2], value);
+                break;
+            default:
+                throw new IOException();
         }
     }
 
     static void load() throws IOException {
-        if (!Files.exists(STORE)) {
-            if (Files.exists(DATA.resolve("tracker.properties.bak"))) throw new IOException();
+        if (STORE.exists()) {
+            try (Scanner file = new Scanner(STORE, "UTF-8")) {
+                if (!file.hasNextLine() || !file.nextLine().equals("CN4001\t1")) throw new IOException();
+                while (file.hasNextLine()) readRecord(file.nextLine().split("\t", -1));
+                if (file.ioException() != null) throw file.ioException();
+            }
+        } else {
+            if (BACKUP.exists()) throw new IOException();
             return;
         }
-        Properties properties = new Properties();
-        try (Reader reader = Files.newBufferedReader(STORE)) { properties.load(reader); }
-        if (!"1".equals(properties.getProperty("version"))) throw new IOException();
-        for (String key : properties.stringPropertyNames()) {
-            String[] fields = properties.getProperty(key).split("\t", -1);
-            if (key.startsWith("user.")) {
-                String name = key.substring(5);
-                if (fields.length != 5 || !validUsername(name)
-                        || !(fields[0].equals("TEACHER") || fields[0].equals("ASSISTANT"))
-                        || Base64.getDecoder().decode(fields[1]).length != 16
-                        || Base64.getDecoder().decode(fields[2]).length != 32) throw new IOException();
-                Account account = new Account(name, fields[0], fields[1], fields[2]);
-                account.failures = Integer.parseInt(fields[3]);
-                account.lockedUntil = Long.parseLong(fields[4]);
-                if (account.failures < 0 || account.failures > 3 || account.lockedUntil < 0
-                        || (account.failures == 3) != (account.lockedUntil > 0)) throw new IOException();
-                accounts.add(account);
-            } else if (key.startsWith("student.")) {
-                String id = key.substring(8);
-                if (fields.length != 2 || !validId(id) || !validText(fields[0], 100)
-                        || !validName(fields[0]) || !validText(fields[1], 50)) throw new IOException();
-                if (findStudent(id) != null) throw new IOException();
-                students.add(new Student(id, fields[0], fields[1]));
-            } else if (key.startsWith("assessment.")) {
-                String id = key.substring(11);
-                if (fields.length != 3 || !validId(id) || !validText(fields[0], 100)
-                        || !validText(fields[1], 50)) throw new IOException();
-                double maximum = Double.parseDouble(fields[2]);
-                if (!Double.isFinite(maximum) || maximum <= 0 || maximum > 1_000_000) throw new IOException();
-                if (findAssessment(id) != null) throw new IOException();
-                assessments.add(new Assessment(id, fields[0], fields[1], maximum));
-            } else if (key.startsWith("grade.")) {
-                double value = Double.parseDouble(properties.getProperty(key));
-                if (!Double.isFinite(value) || value < 0) throw new IOException();
-                String[] ids = key.substring(6).split(":", -1);
-                if (ids.length != 2 || findGrade(ids[0], ids[1]) != null) throw new IOException();
-                grades.add(new Grade(ids[0], ids[1], value));
-            } else if (!key.equals("version")) throw new IOException();
-        }
         boolean hasTeacher = false;
-        for (Account account : accounts) {
-            if (account.role.equals("TEACHER")) hasTeacher = true;
+        for (int i = 0; i < accountCount; i++) {
+            if (accounts[i].getRole().equals("TEACHER")) hasTeacher = true;
         }
         if (!hasTeacher) throw new IOException();
-        for (Grade grade : grades) {
-            Student student = findStudent(grade.studentId);
-            Assessment assessment = findAssessment(grade.assessmentId);
-            if (student == null || assessment == null || !student.group.equals(assessment.group)
-                    || grade.mark > assessment.maximum) throw new IOException();
+        for (int i = 0; i < gradeCount; i++) {
+            Grade g = grades[i];
+            Student student = findStudent(g.getStudentId());
+            Assessment assessment = findAssessment(g.getAssessmentId());
+            if (student == null || assessment == null || !student.getGroup().equals(assessment.getGroup())
+                    || g.getMark() > assessment.getMaximum()) throw new IOException();
         }
     }
+
     static Account findAccount(String username) {
-        for (Account account : accounts) {
-            if (account.username.equals(username)) return account;
+        for (int i = 0; i < accountCount; i++) {
+            Account account = accounts[i];
+            if (account.getUsername().equals(username)) return account;
         }
         return null;
     }
@@ -265,25 +303,25 @@ public class StudentAssessmentTracker {
 
     // NOTE: Start of Sweillem's work.
     static class Student {
-        String id, name, group;
-
+        private final String id, name, group;
         Student(String id, String name, String group) {
-            this.id = id;
-            this.name = name;
-            this.group = group;
+            this.id = id; this.name = name; this.group = group;
         }
+        String getId() { return id; }
+        String getName() { return name; }
+        String getGroup() { return group; }
     }
 
     static class Assessment {
-        String id, title, group;
-        double maximum;
-
+        private final String id, title, group;
+        private final double maximum;
         Assessment(String id, String title, String group, double maximum) {
-            this.id = id;
-            this.title = title;
-            this.group = group;
-            this.maximum = maximum;
+            this.id = id; this.title = title; this.group = group; this.maximum = maximum;
         }
+        String getId() { return id; }
+        String getTitle() { return title; }
+        String getGroup() { return group; }
+        double getMaximum() { return maximum; }
     }
 
     static void studentMenu() throws IOException {
@@ -291,8 +329,9 @@ public class StudentAssessmentTracker {
         if (option == 2) {
             String query = line("ID, name or group (blank lists all): ").trim().toLowerCase(Locale.ROOT);
             int count = 0;
-            for (Student student : students) {
-                String searchable = student.id + " " + student.name + " " + student.group;
+            for (int i = 0; i < studentCount; i++) {
+            Student student = students[i];
+                String searchable = student.getId() + " " + student.getName() + " " + student.getGroup();
                 if (searchable.toLowerCase(Locale.ROOT).contains(query)) {
                     showStudent(student);
                     count++;
@@ -302,6 +341,10 @@ public class StudentAssessmentTracker {
             return;
         }
         if (!teacher()) return;
+        if (studentCount == students.length) {
+            System.out.println("Student limit reached.");
+            return;
+        }
         String id = identifier("New student ID: ");
         if (findStudent(id) != null) {
             System.out.println("Student ID already exists.");
@@ -317,7 +360,7 @@ public class StudentAssessmentTracker {
         Student student = new Student(id, name, group);
         showStudent(student);
         if (!confirm("Save student?")) return;
-        students.add(student);
+        students[studentCount++] = student;
         save();
         System.out.println("Student saved.");
     }
@@ -325,11 +368,15 @@ public class StudentAssessmentTracker {
     static void assessmentMenu() throws IOException {
         int option = choice("1 Create assessment, 2 List assessments: ", 1, 2);
         if (option == 2) {
-            for (Assessment assessment : assessments) showAssessment(assessment);
-            System.out.println(assessments.size() + " assessment(s).");
+            for (int i = 0; i < assessmentCount; i++) showAssessment(assessments[i]);
+            System.out.println(assessmentCount + " assessment(s).");
             return;
         }
         if (!teacher()) return;
+        if (assessmentCount == assessments.length) {
+            System.out.println("Assessment limit reached.");
+            return;
+        }
         String id = identifier("New assessment ID: ");
         if (findAssessment(id) != null) {
             System.out.println("Assessment ID already exists.");
@@ -341,29 +388,31 @@ public class StudentAssessmentTracker {
         Assessment assessment = new Assessment(id, title, group, maximum);
         showAssessment(assessment);
         if (!confirm("Save assessment?")) return;
-        assessments.add(assessment);
+        assessments[assessmentCount++] = assessment;
         save();
         System.out.println("Assessment saved.");
     }
 
     static void showStudent(Student student) {
-        System.out.println("Student: " + student.id + " | " + student.name + " | Group " + student.group);
+        System.out.println("Student: " + student.getId() + " | " + student.getName() + " | Group " + student.getGroup());
     }
 
     static void showAssessment(Assessment assessment) {
         System.out.printf(Locale.ROOT, "Assessment: %s | %s | Group %s | Maximum %.2f%n",
-                assessment.id, assessment.title, assessment.group, assessment.maximum);
+                assessment.getId(), assessment.getTitle(), assessment.getGroup(), assessment.getMaximum());
     }
     static Student findStudent(String id) {
-        for (Student student : students) {
-            if (student.id.equals(id)) return student;
+        for (int i = 0; i < studentCount; i++) {
+            Student student = students[i];
+            if (student.getId().equals(id)) return student;
         }
         return null;
     }
 
     static Assessment findAssessment(String id) {
-        for (Assessment assessment : assessments) {
-            if (assessment.id.equals(id)) return assessment;
+        for (int i = 0; i < assessmentCount; i++) {
+            Assessment assessment = assessments[i];
+            if (assessment.getId().equals(id)) return assessment;
         }
         return null;
     }
@@ -371,19 +420,25 @@ public class StudentAssessmentTracker {
 
     // NOTE: Start of Hamza's work.
     static class Grade {
-        String studentId, assessmentId;
-        double mark;
-
+        private final String studentId, assessmentId;
+        private double mark;
         Grade(String studentId, String assessmentId, double mark) {
-            this.studentId = studentId;
-            this.assessmentId = assessmentId;
-            this.mark = mark;
+            this.studentId = studentId; this.assessmentId = assessmentId; this.mark = mark;
+        }
+        String getStudentId() { return studentId; }
+        String getAssessmentId() { return assessmentId; }
+        double getMark() { return mark; }
+        boolean setMark(double value, double maximum) {
+            if (!Double.isFinite(value) || value < 0 || value > maximum) return false;
+            mark = value;
+            return true;
         }
     }
 
     static Grade findGrade(String studentId, String assessmentId) {
-        for (Grade grade : grades) {
-            if (grade.studentId.equals(studentId) && grade.assessmentId.equals(assessmentId)) {
+        for (int i = 0; i < gradeCount; i++) {
+            Grade grade = grades[i];
+            if (grade.getStudentId().equals(studentId) && grade.getAssessmentId().equals(assessmentId)) {
                 return grade;
             }
         }
@@ -398,27 +453,31 @@ public class StudentAssessmentTracker {
             System.out.println("Student or assessment not found.");
             return;
         }
-        if (!student.group.equals(assessment.group)) {
+        if (!student.getGroup().equals(assessment.getGroup())) {
             System.out.println("Assessment does not belong to the student's group.");
             return;
         }
-        Grade previous = findGrade(student.id, assessment.id);
+        Grade previous = findGrade(student.getId(), assessment.getId());
         if (previous != null && !teacher()) return;
         showStudent(student);
         showAssessment(assessment);
         if (previous == null) {
             System.out.println("Previous mark: Not entered");
         } else {
-            System.out.println("Previous mark: " + previous.mark);
+            System.out.println("Previous mark: " + previous.getMark());
         }
-        double value = mark("New mark: ", assessment.maximum, true);
+        double value = mark("New mark: ", assessment.getMaximum(), true);
         String question = "Save this grade?";
         if (previous != null) question = "Confirm correction of the existing grade?";
         if (!confirm(question)) return;
         if (previous == null) {
-            grades.add(new Grade(student.id, assessment.id, value));
+            if (gradeCount == grades.length) {
+                System.out.println("Grade limit reached.");
+                return;
+            }
+            grades[gradeCount++] = new Grade(student.getId(), assessment.getId(), value);
         } else {
-            previous.mark = value;
+            if (!previous.setMark(value, assessment.getMaximum())) return;
         }
         save();
         System.out.println("Grade saved.");
@@ -431,28 +490,25 @@ public class StudentAssessmentTracker {
             return;
         }
         showAssessment(assessment);
-        List<Student> group = new ArrayList<>();
-        for (Student student : students) {
-            if (student.group.equals(assessment.group)) group.add(student);
+        int enrolled = 0;
+        for (int i = 0; i < studentCount; i++) {
+            if (students[i].getGroup().equals(assessment.getGroup())) enrolled++;
         }
-        int missing = printMissing(group, assessment.id, 0, group.size());
-        System.out.println("Missing: " + missing + " of " + group.size() + " enrolled student(s).");
+        int missing = printMissing(students, assessment, 0);
+        System.out.println("Missing: " + missing + " of " + enrolled + " enrolled student(s).");
     }
 
-    static int printMissing(List<Student> group, String assessmentId, int start, int end) {
-        if (start >= end) return 0;
-        if (end - start == 1) {
-            Student student = group.get(start);
-            if (findGrade(student.id, assessmentId) == null) {
-                showStudent(student);
-                System.out.println("  Not entered");
-                return 1;
-            }
-            return 0;
+    static int printMissing(Student[] group, Assessment assessment, int index) {
+        if (index == studentCount) return 0;
+        int missing = 0;
+        Student student = group[index];
+        if (student.getGroup().equals(assessment.getGroup())
+                && findGrade(student.getId(), assessment.getId()) == null) {
+            showStudent(student);
+            System.out.println("  Not entered");
+            missing = 1;
         }
-        int middle = start + (end - start) / 2;
-        return printMissing(group, assessmentId, start, middle)
-                + printMissing(group, assessmentId, middle, end);
+        return missing + printMissing(group, assessment, index + 1);
     }
 
     static void studentReport() {
@@ -463,16 +519,17 @@ public class StudentAssessmentTracker {
         }
         showStudent(student);
         int recorded = 0, missing = 0;
-        for (Assessment assessment : assessments) {
-            if (!student.group.equals(assessment.group)) continue;
-            Grade grade = findGrade(student.id, assessment.id);
+        for (int i = 0; i < assessmentCount; i++) {
+            Assessment assessment = assessments[i];
+            if (!student.getGroup().equals(assessment.getGroup())) continue;
+            Grade grade = findGrade(student.getId(), assessment.getId());
             if (grade == null) {
-                System.out.println(assessment.id + " | " + assessment.title + " | Not entered");
+                System.out.println(assessment.getId() + " | " + assessment.getTitle() + " | Not entered");
                 missing++;
             } else {
                 System.out.printf(Locale.ROOT, "%s | %s | %.2f / %.2f | %.2f%%%n",
-                        assessment.id, assessment.title, grade.mark, assessment.maximum,
-                        grade.mark / assessment.maximum * 100);
+                        assessment.getId(), assessment.getTitle(), grade.getMark(), assessment.getMaximum(),
+                        grade.getMark() / assessment.getMaximum() * 100);
                 recorded++;
             }
         }
@@ -485,54 +542,46 @@ public class StudentAssessmentTracker {
         System.out.println("STUDENT ASSESSMENT AND REPORT TRACKER - CN4001");
         System.out.println("Private local records. Use fictional data for classroom demonstrations.");
         try {
-            Files.createDirectories(DATA);
-            try (FileChannel channel = FileChannel.open(DATA.resolve("tracker.lock"),
-                    StandardOpenOption.CREATE, StandardOpenOption.WRITE);
-                 FileLock lock = channel.tryLock()) {
-                if (lock == null) {
-                    System.out.println("The tracker is already open. Close the other instance first.");
-                    return;
+            if (!DATA.isDirectory() && !DATA.mkdirs()) throw new IOException();
+            load();
+            if (accountCount == 0) setup();
+            boolean running = true;
+            while (running) {
+                if (current == null) {
+                    running = login();
+                    continue;
                 }
-                load();
-                if (accounts.isEmpty()) setup();
-                boolean running = true;
-                while (running) {
-                    if (current == null) {
-                        running = login();
-                        continue;
-                    }
-                    System.out.println("\n1 Students (add / find)\n2 Assessments (create / list)"
-                            + "\n3 Enter or correct grade\n4 Find missing grades\n5 View student report"
-                            + "\n6 Manage accounts\n7 Logout\n8 Exit");
-                    switch (choice("Choose 1-8: ", 1, 8)) {
-                        case 1:
-                            studentMenu();
-                            break;
-                        case 2:
-                            assessmentMenu();
-                            break;
-                        case 3:
-                            enterGrade();
-                            break;
-                        case 4:
-                            missingGrades();
-                            break;
-                        case 5:
-                            studentReport();
-                            break;
-                        case 6:
-                            manageAccounts();
-                            break;
-                        case 7:
-                            current = null;
-                            System.out.println("Logged out.");
-                            break;
-                        case 8:
-                            running = false;
-                            break;
-                        default:
-                            System.out.println("Invalid menu choice.");
-                    }
+                System.out.println("\n1 Students (add / find)\n2 Assessments (create / list)"
+                        + "\n3 Enter or correct grade\n4 Find missing grades\n5 View student report"
+                        + "\n6 Manage accounts\n7 Logout\n8 Exit");
+                switch (choice("Choose 1-8: ", 1, 8)) {
+                    case 1:
+                        studentMenu();
+                        break;
+                    case 2:
+                        assessmentMenu();
+                        break;
+                    case 3:
+                        enterGrade();
+                        break;
+                    case 4:
+                        missingGrades();
+                        break;
+                    case 5:
+                        studentReport();
+                        break;
+                    case 6:
+                        manageAccounts();
+                        break;
+                    case 7:
+                        current = null;
+                        System.out.println("Logged out.");
+                        break;
+                    case 8:
+                        running = false;
+                        break;
+                    default:
+                        System.out.println("Invalid menu choice.");
                 }
             }
             System.out.println("Goodbye.");
